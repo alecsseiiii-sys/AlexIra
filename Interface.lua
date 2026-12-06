@@ -4,6 +4,7 @@ local display, swingBar, selectedSeal, optionsID, preview
 local buffView, buffToggle, nativeIndicator
 local nativeStyles = {}
 local moving = false
+local movingSwing, draggingSwing, swingPreviewUntil = false, false, 0
 local solid = "Interface\\Buttons\\WHITE8X8"
 local media = "Interface\\AddOns\\AlexIra\\Media\\"
 local starlight = "Interface\\Cooldown\\star4"
@@ -115,20 +116,22 @@ local function PaintCharges(face, seal, count, nativeOnly)
 end
 
 local function RenderSwingTimer(now)
-    if layouts[display.style].lightStages then
+    local free = addon.db.swingTimerPosition == "free"
+    if not free and layouts[display.style].lightStages then
         swingBar:Hide()
         return
     end
     local timer = addon.swingTimer
     local flash = timer.at and now < timer.at + 0.4
     local counting = timer.endsAt and now < timer.endsAt + 0.4
-    local sample = not flash and not counting and (preview or moving)
-    if not addon.db.showSwingTimer or not (flash or counting or sample) then
+    local sample = not flash and not counting
+        and (movingSwing or now < swingPreviewUntil or (not free and (preview or moving)))
+    if (not addon.db.showSwingTimer and not movingSwing) or not (flash or counting or sample or movingSwing) then
         swingBar:Hide()
         return
     end
 
-    local strata = (moving or preview) and "FULLSCREEN_DIALOG" or "MEDIUM"
+    local strata = (movingSwing or sample or (not free and (moving or preview))) and "FULLSCREEN_DIALOG" or "MEDIUM"
     if swingBar.strata ~= strata then
         swingBar.strata = strata
         swingBar:SetFrameStrata(strata)
@@ -136,7 +139,8 @@ local function RenderSwingTimer(now)
     local remaining = counting and math.max(0, timer.endsAt - now)
     local progress = remaining and math.max(0, 1 - remaining / timer.period)
     swingBar.progress:SetValue(progress or (sample and 0.55 or 0))
-    swingBar.time:SetText(remaining and string.format("%.1f s", remaining) or (sample and "Prévia" or ""))
+    swingBar.time:SetText(movingSwing and "Arraste" or (remaining and string.format("%.1f s", remaining)
+        or (sample and "Prévia" or "")))
     swingBar.flash:SetShown(flash == true)
     if flash then
         swingBar:SetBackdropBorderColor(1, 0.82, 0.4)
@@ -245,21 +249,26 @@ local function Label(parent, style, text, x, y)
 end
 
 local function PaintBackground()
-    if layouts[display.style].lightStages then return end
     local alpha = addon.db.backgroundOpacity / 10
-    display.face:SetBackdropColor(0.17, 0.18, 0.19, alpha)
+    if not layouts[display.style].lightStages then
+        display.face:SetBackdropColor(0.17, 0.18, 0.19, alpha)
+    end
     swingBar:SetBackdropColor(0.17, 0.18, 0.19, alpha)
 end
 
-local function PositionIndicator(frame)
-    local position = addon.db.position
+local function PositionFrame(frame, position, defaultY)
     frame:ClearAllPoints()
     if type(position) == "table" and anchors[position[1]] and anchors[position[2]]
-        and type(position[3]) == "number" and type(position[4]) == "number" then
+        and type(position[3]) == "number" and math.abs(position[3]) < math.huge
+        and type(position[4]) == "number" and math.abs(position[4]) < math.huge then
         frame:SetPoint(position[1], UIParent, position[2], position[3], position[4])
     else
-        frame:SetPoint("CENTER", UIParent, "CENTER", 0, -154)
+        frame:SetPoint("CENTER", UIParent, "CENTER", 0, defaultY)
     end
+end
+
+local function PositionIndicator(frame)
+    PositionFrame(frame, addon.db.position, -154)
 end
 
 local function ResetPosition()
@@ -296,7 +305,9 @@ local function DrawLightStage(parent, layers, tintUpdates)
             texture:SetAllPoints(parent)
         end
         ApplyLightTint(texture, layer)
-        if layer.alternateTint then tintUpdates[#tintUpdates + 1] = { texture = texture, layer = layer } end
+        if tintUpdates and layer.alternateTint then
+            tintUpdates[#tintUpdates + 1] = { texture = texture, layer = layer }
+        end
         if layer.glow then texture:SetBlendMode("ADD") end
     end
 end
@@ -309,7 +320,7 @@ local function CreateLightSealIcon(parent)
     icon:SetSize(20, 20)
     icon:SetPoint("CENTER", layer, "CENTER", 0, 12)
     icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    return icon, layer
+    return icon
 end
 
 local function RefreshPrismEffect(texture)
@@ -414,22 +425,45 @@ end
 
 local function LayoutSwingBar()
     local layout = layouts[display.style]
+    local position = addon.db.swingTimerPosition
+    local height = addon.db.swingTimerThickness == "thick" and 9 or 4
+    swingBar:SetHeight(20 + height)
+    swingBar.progress:SetHeight(height)
+    if position == "free" then
+        swingBar:SetWidth(180)
+        if not draggingSwing then PositionFrame(swingBar, addon.db.swingTimerAnchor, -229) end
+        return
+    end
     if layout.lightStages then
         swingBar:Hide()
         return
     end
-    local face = display.face
-    local above = addon.db.swingTimerPosition == "above"
-    local height = addon.db.swingTimerThickness == "thick" and 9 or 4
     swingBar:SetWidth(layout.plate[1])
-    swingBar:SetHeight(20 + height)
-    swingBar.progress:SetHeight(height)
     swingBar:ClearAllPoints()
-    if above then
-        swingBar:SetPoint("BOTTOM", face, "TOP", 0, 4)
+    if position == "above" then
+        swingBar:SetPoint("BOTTOM", display.face, "TOP", 0, 4)
     else
-        swingBar:SetPoint("TOP", face, "BOTTOM", 0, -4)
+        swingBar:SetPoint("TOP", display.face, "BOTTOM", 0, -4)
     end
+end
+
+local function FinishSwingMove()
+    if not movingSwing then return end
+    if draggingSwing then
+        swingBar:StopMovingOrSizing()
+        swingBar:SetUserPlaced(false)
+        local point, _, relativePoint, x, y = swingBar:GetPoint()
+        addon.db.swingTimerAnchor = { point, relativePoint, x, y }
+        draggingSwing = false
+    end
+    movingSwing = false
+    swingBar:EnableMouse(false)
+end
+
+local function PreviewSwingBar()
+    local now = GetTime()
+    swingPreviewUntil = now + 4
+    RenderSwingTimer(now)
 end
 
 local function ApplyStyle()
@@ -452,6 +486,18 @@ end
 local function BuildSwingBar()
     swingBar = CreateFrame("Frame", nil, UIParent, "BackdropTemplate")
     swingBar:SetClampedToScreen(true)
+    swingBar:SetMovable(true)
+    swingBar:EnableMouse(false)
+    swingBar:RegisterForDrag("LeftButton")
+    swingBar:SetScript("OnDragStart", function(self)
+        if not movingSwing then return end
+        self:StartMoving()
+        draggingSwing = true
+    end)
+    swingBar:SetScript("OnDragStop", function()
+        FinishSwingMove()
+        PreviewSwingBar()
+    end)
     swingBar:SetBackdrop({ bgFile = solid, edgeFile = solid, edgeSize = 1 })
     swingBar.title = Label(swingBar, "GameFontHighlightSmall", "Ataque branco", 7, -4)
     swingBar.time = swingBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -547,17 +593,37 @@ local function BuildSwingAppearance(panel)
             menu:CreateRadio(label, function()
                 return addon.db[setting] == value
             end, function()
+                FinishSwingMove()
                 addon.db[setting] = value
                 LayoutSwingBar()
-                if addon.db.showSwingTimer then PreviewAppearance() end
+                PreviewSwingBar()
             end)
         end
         menu:CreateTitle("Posição")
         AddChoice("Acima", "swingTimerPosition", "above")
         AddChoice("Abaixo", "swingTimerPosition", "below")
+        AddChoice("Livre", "swingTimerPosition", "free")
         menu:CreateTitle("Espessura")
         AddChoice("Grossa", "swingTimerThickness", "thick")
         AddChoice("Fina", "swingTimerThickness", "thin")
+        menu:CreateButton(movingSwing and "Concluir movimento" or "Mover barra", function()
+            if movingSwing then
+                FinishSwingMove()
+            else
+                addon.db.swingTimerPosition = "free"
+                LayoutSwingBar()
+                movingSwing = true
+                swingBar:EnableMouse(true)
+            end
+            PreviewSwingBar()
+        end)
+        menu:CreateButton("Restaurar posição da barra", function()
+            FinishSwingMove()
+            addon.db.swingTimerPosition = "free"
+            addon.db.swingTimerAnchor = nil
+            LayoutSwingBar()
+            PreviewSwingBar()
+        end)
     end)
 end
 
@@ -692,6 +758,7 @@ local function BindBuffFace(button, layout)
     art:SetAlpha(0.79)
     local face = CreateFace(layout, button, true)
     face:SetBackdropBorderColor(0.50, 0.36, 0.19)
+    face:SetBackdropColor(0.17, 0.18, 0.19, addon.db.backgroundOpacity / 10)
     button:SetIcon(face.icon)
     if not pcall(button.SetSpellName, button, face.title) then face.title:SetText("Eco do selo") end
     if not pcall(button.SetDurationText, button, face.status) then face.status:SetText("Buff") end
@@ -718,15 +785,15 @@ local function AddEchoSlot(view, layout, spells, initialize, levelOffset)
     view.containers[#view.containers + 1] = container
 end
 
-local function BindLightThreshold(button, layers, stacks, tintUpdates)
+local function BindLightThreshold(button, layers, stacks, prismEffect)
     -- The client controls visibility. Only the artwork attached to this frame is visible.
     local gate = CreateFrame("StatusBar", nil, button)
     gate:SetAllPoints(button)
     gate:SetStatusBarTexture(solid)
     gate:SetStatusBarColor(0, 0, 0, 0)
-    DrawLightStage(gate, layers, tintUpdates)
+    DrawLightStage(gate, layers)
+    if prismEffect then CreatePrismEffect(gate) end
     button:SetApplicationBar(gate, { minApplications = stacks, maxApplications = addon.maxStacks })
-    return gate
 end
 
 local function BuildBuffDisplay(view, layout)
@@ -735,20 +802,15 @@ local function BuildBuffDisplay(view, layout)
     for id in pairs(addon.sealByEcho) do spells[id] = true end
     if layout and layout.lightStages then
         local stages = layout.lightStages
-        view.lightTints = {}
         AddEchoSlot(view, layout, spells, function(button)
-            DrawLightStage(button, stages[1], view.lightTints)
-            BindLightThreshold(button, stages[2], 2, view.lightTints)
+            DrawLightStage(button, stages[1])
+            BindLightThreshold(button, stages[2], 2)
             view.hasSecondStage = true
         end, 1)
         AddEchoSlot(view, layout, spells, function(button)
-            local gate = BindLightThreshold(button, stages[3], 3, view.lightTints)
-            if layout.maxStackEffect then view.prismEffect = CreatePrismEffect(gate) end
-            if layout.sealIcon then
-                local icon, layer = CreateLightSealIcon(button)
-                button:SetIcon(icon)
-                view.sealIconLayer = layer
-            end
+            local icon = layout.sealIcon and addon.db.showPrismSeal and CreateLightSealIcon(button)
+            BindLightThreshold(button, stages[3], 3, layout.maxStackEffect)
+            if icon then button:SetIcon(icon) end
             view.hasThirdStage = true
         end, 5)
         return
@@ -806,6 +868,17 @@ local function ShowBuffView(view, shown)
     view.enabled = shown
 end
 
+local function BuffViewKey(id, layout)
+    -- Managed aura children may become forbidden after binding. Select a view
+    -- configured at creation rather than writing to its children later.
+    if id == "prism" then
+        return table.concat({ id, tostring(addon.db.showPrismSeal), tostring(addon.db.prismTrafficColors),
+            addon.db.prismEffect }, ":")
+    end
+    if layout.lightStages then return id end
+    return id .. ":" .. addon.db.backgroundOpacity
+end
+
 function addon.RefreshBuffDisplay()
     if display.face.lightTints then RefreshLightTints(display.face.lightTints) end
     if display.face.prismEffect then RefreshPrismEffect(display.face.prismEffect) end
@@ -828,27 +901,19 @@ function addon.RefreshBuffDisplay()
 
     local nextIndicator
     if addon.db.preferBuffCount then
-        local id = display.style
-        if nativeStyles[id] == nil then
-            nativeStyles[id] = CreateBuffDisplay(layout) or false
-            if not nativeStyles[id] then
+        local key = BuffViewKey(display.style, layout)
+        if nativeStyles[key] == nil then
+            nativeStyles[key] = CreateBuffDisplay(layout) or false
+            if not nativeStyles[key] then
                 DEFAULT_CHAT_FRAME:AddMessage("AlexIra: usando o indicador original até o visor nativo estar disponível.")
             end
         end
-        nextIndicator = nativeStyles[id] or nil
+        nextIndicator = nativeStyles[key] or nil
     end
     if nativeIndicator ~= nextIndicator then ShowBuffView(nativeIndicator, false) end
     nativeIndicator = nextIndicator
     if nativeIndicator then
         PositionIndicator(nativeIndicator.host)
-        if nativeIndicator.face then
-            nativeIndicator.face:SetBackdropColor(0.17, 0.18, 0.19, addon.db.backgroundOpacity / 10)
-        end
-        if nativeIndicator.sealIconLayer then
-            nativeIndicator.sealIconLayer:SetShown(addon.db.showPrismSeal)
-        end
-        if nativeIndicator.lightTints then RefreshLightTints(nativeIndicator.lightTints) end
-        if nativeIndicator.prismEffect then RefreshPrismEffect(nativeIndicator.prismEffect) end
         ShowBuffView(nativeIndicator, true)
     end
     addon.Render()
@@ -953,9 +1018,14 @@ local function BuildOptions(isPaladin)
 
     CheckOption(panel, "Mostrar timer de ataque branco", 21, -429, "showSwingTimer", function()
         if addon.db.showSwingTimer then
-            PreviewAppearance()
+            if layouts[display.style].lightStages and addon.db.swingTimerPosition ~= "free" then
+                addon.db.swingTimerPosition = "free"
+                LayoutSwingBar()
+            end
+            PreviewSwingBar()
         else
-            addon.Render()
+            FinishSwingMove()
+            RenderSwingTimer(GetTime())
         end
     end)
     if isPaladin then
@@ -964,6 +1034,8 @@ local function BuildOptions(isPaladin)
         CheckOption(panel, "Som de 3 sem espera", 267, -460, "instantMaxAlert")
     end
     panel:SetScript("OnHide", function()
+        FinishSwingMove()
+        swingPreviewUntil = 0
         moving = false
         if preview and preview.appearance then preview = nil end
         move:SetChecked(false)
